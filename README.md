@@ -29,6 +29,24 @@
 
 ### 更新记录
 
+#### v2.4.0 (2026-12-15) - 中文
+
+##### 安全加固
+
+- 🔒 **消除工作流注入与供应链风险**：修复 `Update schedule for next renewal` 表达式注入；CI 依赖安装迁移至 `uv sync --frozen --no-dev --no-build`，锁定全部 Action 至提交 SHA 并补齐 `permissions`、`concurrency`、`timeout-minutes`
+- 🛡️ **调试页面脱敏与配置清理**：保存 `debug_page.html` 前先脱敏邮箱、会话 ID 与隐藏表单值，并纳入失败产物归档；解除 `.claude/settings.json` 与 `.vscode/settings.json` 的 Git 跟踪
+
+##### 稳定性与功能增强
+
+- 🔄 **实现真正跨天续试**：新增失败路径步骤 `Schedule next-day retry on failure`，重试全部失败后自动将 cron 顺延至次日；无 `PAT_WITH_WORKFLOW_SCOPE` 时平滑降级不中断任务
+- 📧 **IMAP PIN 检索与邮件解码升级**：使用固定英文月份、昨日 `SINCE` 与 `UID` 基线快照防止跨时区漏邮及旧 PIN 复用；改用 `email.message_from_bytes` 兼容非 UTF-8 邮件，支持跳过附件与 `text/html` 回退并设置连接超时
+- 📨 **SMTP 邮件可靠性加固**：支持 `465` 端口隐式 SSL (`SMTP_SSL`) 与上下文管理器自动释放连接，捕获 `OSError` 避免退出码被覆盖；`run()` 采用失败关闭默认值并完善续期响应与续期后状态校验
+
+##### 架构与质量
+
+- 🏗️ **配置注入与模块拆分**：引入 `BotConfig` 依赖注入，将 `RenewalBot` 拆分为 `EmailNotifier`、`CaptchaSolver`、`ImapPinClient` 协作类
+- 🧹 **SonarQube / SonarLint 清理与测试扩充**：修复正则回溯、重复字符类、认知复杂度与重复字面量告警；单元测试扩充至 173 项（含 RFC 4226 向量校验）
+
 #### v2.3.1 (2026-04-16) - 中文
 
 ##### 关键修复
@@ -174,9 +192,9 @@
 | `EMAIL_HOST`              | `imap.gmail.com`                | 您的邮箱 IMAP 服务器地址。                                                                                                                              |
 | `EMAIL_USERNAME`          | `your_email@gmail.com`          | 您的完整邮箱地址。                                                                                                                                      |
 | `EMAIL_PASSWORD`          | `abcd efgh ijkl mnop`           | 您的邮箱**应用专用密码**。                                                                                                                              |
-| `NOTIFICATION_EMAIL`      | `your_notify_email@example.com` | 用于接收运行报告的邮箱地址。                                                                                                                            |
+| `NOTIFICATION_EMAIL`      | `your_notify_email@example.com` | **(可选)** 用于接收运行报告的邮箱地址（未设置时跳过发送）。                                                                                             |
 | `SMTP_HOST`               | `smtp.gmail.com`                | **(可选)** 手动指定 SMTP 服务器。若不提供，将尝试从 IMAP 配置推断。                                                                                     |
-| `SMTP_PORT`               | `587`                           | **(可选)** 手动指定 SMTP 端口。默认为 587。                                                                                                             |
+| `SMTP_PORT`               | `587`                           | **(可选)** 手动指定 SMTP 端口。`465` 自动使用 `SMTP_SSL`，其余端口使用 `STARTTLS`（默认 `587`）。                                                      |
 | `PAT_WITH_WORKFLOW_SCOPE` | `github_pat_xxxx`               | **(推荐)** 用于动态调度的 [Fine-grained PAT](https://github.com/settings/personal-access-tokens/new)。需设置权限：`Contents` (RW) 和 `Workflows` (RW)。 |
 
 **请务必确保 Secret 名称与上表完全一致，并将示例值替换为您自己的真实信息。**
@@ -190,7 +208,7 @@
 3. 点击 `Run workflow` 按钮来手动触发一次运行。
 4. 您可以点击运行中的任务，实时查看日志输出。
 
-脚本默认在请求 PIN 码后等待 **30 秒** 再去邮箱中读取。如果您的邮件接收有延迟，可以修改 `Euserv_Renewal.py` 文件顶部的 `WAITING_TIME_OF_PIN` 常量，例如改为 `60`。
+脚本默认在请求 PIN 码后等待 **30 秒** 再去邮箱中读取。如果您的邮件接收有延迟，可以修改 `Euserv_Renewal.py` 文件顶部的 `PIN_WAIT_SECONDS` 常量，例如改为 `60`。
 
 ### 定时任务配置
 
@@ -223,6 +241,24 @@
 ## English Version
 
 ### Changelog
+
+#### v2.4.0 (2026-12-15) - English
+
+##### Security Hardening
+
+- 🔒 **Workflow injection & supply-chain hardening**: Eliminated expression interpolation in `Update schedule for next renewal`; migrated CI dependency installation to `uv sync --frozen --no-dev --no-build`, pinned all Actions to commit SHAs, and added `permissions`, `concurrency`, and `timeout-minutes`
+- 🛡️ **Debug HTML sanitization & repo hygiene**: Sanitized emails, session IDs, and hidden input values before saving `debug_page.html` and included it in failure artifacts; untracked `.claude/settings.json` and `.vscode/settings.json`
+
+##### Stability & Features
+
+- 🔄 **True cross-day retry**: Added `Schedule next-day retry on failure` to advance cron to the next UTC day when all retries fail; gracefully degrades when `PAT_WITH_WORKFLOW_SCOPE` is absent
+- 📧 **IMAP PIN & email decoding fixes**: Uses locale-independent English months, yesterday's `SINCE`, and pre-request `UID` baseline snapshots to avoid timezone misses and stale PIN reuse; switched to `email.message_from_bytes`, attachment filtering, `text/html` fallback, and socket timeouts
+- 📨 **SMTP & state machine hardening**: Added `SMTP_SSL` support on port `465`, context-managed connections, and `OSError` handling; `run()` now fails closed by default with post-renewal status and final response validation
+
+##### Architecture & Quality
+
+- 🏗️ **Config injection & decomposition**: Introduced `BotConfig` and extracted `EmailNotifier`, `CaptchaSolver`, and `ImapPinClient` collaborators from `RenewalBot`
+- 🧹 **SonarQube / SonarLint fixes & expanded tests**: Resolved regex backtracking, duplicate character class, cognitive complexity, and duplicated literal warnings; expanded unit tests to 173 cases (including RFC 4226 vectors)
 
 #### v2.3.1 (2026-04-16) - English
 
@@ -369,9 +405,9 @@ This is the most critical step. Navigate to your forked repository, go to `Setti
 | `EMAIL_HOST`              | `imap.gmail.com`                | Your email provider's IMAP server.                                                                                                                                      |
 | `EMAIL_USERNAME`          | `your_email@gmail.com`          | Your full email address.                                                                                                                                                |
 | `EMAIL_PASSWORD`          | `abcd efgh ijkl mnop`           | Your email **App Password**.                                                                                                                                            |
-| `NOTIFICATION_EMAIL`      | `your_notify_email@example.com` | The email address to receive status reports.                                                                                                                            |
+| `NOTIFICATION_EMAIL`      | `your_notify_email@example.com` | **(Optional)** The email address to receive status reports (skips email when unset).                                                                    |
 | `SMTP_HOST`               | `smtp.gmail.com`                | **(Optional)** Manually specify SMTP server. Infers from IMAP if not provided.                                                                                          |
-| `SMTP_PORT`               | `587`                           | **(Optional)** Manually specify SMTP port. Defaults to 587.                                                                                                             |
+| `SMTP_PORT`               | `587`                           | **(Optional)** Manually specify SMTP port. Uses `SMTP_SSL` on `465` and `STARTTLS` otherwise (defaults to `587`).                                       |
 | `PAT_WITH_WORKFLOW_SCOPE` | `github_pat_xxxx`               | **(Recommended)** [Fine-grained PAT](https://github.com/settings/personal-access-tokens/new) for dynamic scheduling. Permissions: `Contents` (RW) and `Workflows` (RW). |
 
 **Ensure the secret names are copied exactly and replace the example values with your own real information.**
@@ -385,7 +421,7 @@ This is the most critical step. Navigate to your forked repository, go to `Setti
 3. Click the **`Run workflow`** button to trigger a manual run.
 4. You can click on the running job to view the live logs.
 
-By default, the script waits for **30 seconds** after requesting a PIN before checking your email. If you experience email delays, you can edit the `WAITING_TIME_OF_PIN` constant at the top of the `Euserv_Renewal.py` file (e.g., set it to `60`).
+By default, the script waits for **30 seconds** after requesting a PIN before checking your email. If you experience email delays, you can edit the `PIN_WAIT_SECONDS` constant at the top of the `Euserv_Renewal.py` file (e.g., set it to `60`).
 
 ### Schedule Configuration
 

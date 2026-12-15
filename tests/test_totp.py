@@ -2,8 +2,6 @@
 Tests for HOTP/TOTP functions.
 Validates that our HOTP implementation produces consistent results.
 """
-import pytest
-
 from Euserv_Renewal import _hotp as hotp
 
 
@@ -51,21 +49,43 @@ class TestHOTP:
         result_lower = hotp("gezdgnbvgy3tqojq", 0)
         assert result_upper == result_lower, "Case should not affect result"
 
+    def test_rfc4226_test_vectors(self):
+        """Test against official RFC 4226 Appendix D test vectors."""
+        key = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+        expected = [
+            "755224",
+            "287082",
+            "359152",
+            "969429",
+            "338314",
+            "254676",
+            "287922",
+            "162583",
+            "399871",
+            "520489",
+        ]
+        for counter, expected_code in enumerate(expected):
+            result = hotp(key, counter)
+            assert result == expected_code, (
+                f"Counter {counter}: expected {expected_code}, got {result}"
+            )
 
-class TestValidateConfig:
-    """Test cases for RenewalBot.validate_config() method."""
+    def test_key_with_spaces(self):
+        """Test that spaces in the key are ignored."""
+        assert hotp("GEZD GNBV GY3T QOJQ", 0) == hotp("GEZDGNBVGY3TQOJQ", 0)
 
-    def test_validate_config_import(self):
-        """Test that RenewalBot has validate_config method."""
-        from Euserv_Renewal import RenewalBot
-        bot = RenewalBot()
-        assert callable(bot.validate_config)
+    def test_key_with_hyphens(self):
+        """Test that hyphens in the key are ignored."""
+        assert hotp("GEZD-GNBV-GY3T-QOJQ", 0) == hotp("GEZDGNBVGY3TQOJQ", 0)
 
-    def test_validate_config_returns_tuple(self):
-        """Test that validate_config returns a tuple."""
-        from Euserv_Renewal import RenewalBot
-        bot = RenewalBot()
-        result = bot.validate_config()
-        assert isinstance(result, tuple)
-        assert len(result) == 2
+    def test_key_with_newline(self):
+        """Test that newlines in the key are ignored."""
+        assert hotp("GEZDGNBV\nGY3TQOJQ", 0) == hotp("GEZDGNBVGY3TQOJQ", 0)
 
+    def test_key_with_existing_padding(self):
+        """Test that existing '=' padding is accepted."""
+        assert hotp("GEZDGNBVGY3TQOJQ=", 0) == hotp("GEZDGNBVGY3TQOJQ", 0)
+
+    def test_key_with_mixed_formatting(self):
+        """Test that spaces, hyphens, newlines and padding are all accepted."""
+        assert hotp("GEZD GNBV-GY3T\nQOJQ=", 0) == hotp("GEZDGNBVGY3TQOJQ", 0)

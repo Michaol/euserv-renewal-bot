@@ -61,3 +61,24 @@ class TestSafeEvalMath:
     def test_negative_result(self):
         """Test expression with negative result."""
         assert safe_eval_math("3-10") == -7
+
+    def test_unary_plus(self):
+        """Test unary plus operator."""
+        assert safe_eval_math("+5") == 5
+
+    def test_unary_minus(self):
+        """Test unary minus operator."""
+        assert safe_eval_math("-3+5") == 2
+
+    def test_unary_minus_with_parentheses(self):
+        """Test unary minus applied to a parenthesized expression."""
+        assert safe_eval_math("-(2+3)") == -5
+
+    def test_string_constant_rejected(self):
+        """Test that string constants are rejected."""
+        assert safe_eval_math("'123'") is None
+
+    def test_bool_constants_rejected(self):
+        """Test that boolean constants are rejected."""
+        assert safe_eval_math("True") is None
+        assert safe_eval_math("False") is None

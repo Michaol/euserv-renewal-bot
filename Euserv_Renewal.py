@@ -3,8 +3,10 @@
 
 import os
 import re
+import sys
 import time
 import base64
+from dataclasses import dataclass
 from enum import Enum
 import requests
 from requests.adapters import HTTPAdapter
@@ -13,7 +15,7 @@ from bs4 import BeautifulSoup
 import imaplib
 import email
 from email.message import Message
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Callable
 import smtplib
 from email.mime.text import MIMEText
@@ -38,6 +40,26 @@ class LoginError(Exception):
 
 class RenewalError(Exception):
     """续期相关错误"""
+
+
+def _parse_smtp_port(raw: str, default: int = 587) -> int:
+    """安全解析 SMTP 端口，非法值时回退到默认端口。"""
+    text = raw.strip() if isinstance(raw, str) else ""
+    try:
+        port = int(text)
+    except (ValueError, TypeError):
+        return default
+    if 1 <= port <= 65535:
+        return port
+    return default
+
+
+def _infer_smtp_host(email_host: str) -> str:
+    """根据 IMAP 主机推断 SMTP 主机。"""
+    host = (email_host or "").strip()
+    if not host:
+        return ""
+    return re.sub(r"^imap\.", "smtp.", host, count=1, flags=re.IGNORECASE)
 
 
 # 环境变量配置
@@ -73,28 +95,102 @@ EXIT_FAILURE = 1  # 续约失败，需要重试
 EXIT_SKIPPED = 2  # 未到续约日期，跳过执行
 
 # SMTP 配置 (可选环境变量)
-SMTP_HOST = os.getenv("SMTP_HOST") or (
-    EMAIL_HOST.replace("imap", "smtp") if EMAIL_HOST else ""
-)
-_smtp_port_env = os.getenv("SMTP_PORT", "")
-SMTP_PORT = int(_smtp_port_env) if _smtp_port_env and _smtp_port_env.strip() else 587
+SMTP_HOST = os.getenv("SMTP_HOST") or _infer_smtp_host(EMAIL_HOST)
+SMTP_PORT = _parse_smtp_port(os.getenv("SMTP_PORT", ""))
 
 # GitHub Actions 输出文件
 GITHUB_OUTPUT = os.getenv("GITHUB_OUTPUT", "")
 
 # 登录检测字符串常量
 CAPTCHA_PROMPT = "To finish the login process please solve the following captcha."
+# 注意: EUserv 登录页存在拼写错误 "yout"，保留原始字符串用于匹配实际页面。
 TWO_FA_PROMPT = (
     "To finish the login process enter the PIN that is shown in yout authenticator app."
 )
+TWO_FA_PROMPTS = (
+    TWO_FA_PROMPT,
+    "To finish the login process enter the PIN that is shown in your authenticator app.",
+)
 LOGIN_SUCCESS_INDICATORS = ("Hello", "Confirm or change your customer data here")
 RENEWAL_DATE_PATTERN = r"Contract extension possible from"
+UNKNOWN_DATE = "未知日期"
+HTML_PARSER = "html.parser"
 
 # URL 常量
 EUSERV_ORIGIN = "https://support.euserv.com"
 EUSERV_BASE_URL = f"{EUSERV_ORIGIN}/index.iphp"
 EUSERV_CAPTCHA_URL = f"{EUSERV_ORIGIN}/securimage_show.php"
 TRUECAPTCHA_API_URL = "https://api.apitruecaptcha.org/one/gettext"
+
+# IMAP 日期月份映射 (避免依赖 locale 的 %b)
+_IMAP_MONTHS = (
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
+
+
+def _format_imap_date(d: date) -> str:
+    """格式化 IMAP SINCE 日期 (始终使用英文月份缩写，不依赖系统 locale)"""
+    return f"{d.day:02d}-{_IMAP_MONTHS[d.month - 1]}-{d.year}"
+
+
+@dataclass
+class BotConfig:
+    """脚本配置，支持从环境变量加载或显式注入。"""
+
+    euserv_username: str = ""
+    euserv_password: str = ""
+    euserv_2fa: str = ""
+    captcha_userid: str = ""
+    captcha_apikey: str = ""
+    email_host: str = ""
+    email_username: str = ""
+    email_password: str = ""
+    notification_email: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 587
+    github_output: str = ""
+
+    @classmethod
+    def from_env(cls) -> "BotConfig":
+        email_host = os.getenv("EMAIL_HOST", EMAIL_HOST)
+        smtp_host_env = os.getenv("SMTP_HOST", "")
+        if smtp_host_env:
+            smtp_host = smtp_host_env
+        elif SMTP_HOST:
+            smtp_host = SMTP_HOST
+        else:
+            smtp_host = _infer_smtp_host(email_host)
+        smtp_port_env = os.getenv("SMTP_PORT", "")
+        smtp_port = (
+            _parse_smtp_port(smtp_port_env)
+            if smtp_port_env and smtp_port_env.strip()
+            else SMTP_PORT
+        )
+        return cls(
+            euserv_username=os.getenv("EUSERV_USERNAME", EUSERV_USERNAME),
+            euserv_password=os.getenv("EUSERV_PASSWORD", EUSERV_PASSWORD),
+            euserv_2fa=os.getenv("EUSERV_2FA", EUSERV_2FA),
+            captcha_userid=os.getenv("CAPTCHA_USERID", CAPTCHA_USERID),
+            captcha_apikey=os.getenv("CAPTCHA_APIKEY", CAPTCHA_APIKEY),
+            email_host=email_host,
+            email_username=os.getenv("EMAIL_USERNAME", EMAIL_USERNAME),
+            email_password=os.getenv("EMAIL_PASSWORD", EMAIL_PASSWORD),
+            notification_email=os.getenv("NOTIFICATION_EMAIL", NOTIFICATION_EMAIL),
+            smtp_host=smtp_host,
+            smtp_port=smtp_port,
+            github_output=os.getenv("GITHUB_OUTPUT", GITHUB_OUTPUT),
+        )
 
 
 class LogLevel(Enum):
@@ -110,12 +206,17 @@ class LogLevel(Enum):
 
 def _hotp(key: str, counter: int, digits: int = 6, digest: str = "sha1") -> str:
     """HOTP 算法实现"""
-    key_bytes = base64.b32decode(key.upper() + "=" * ((8 - len(key)) % 8))
+    if digits <= 0:
+        raise ValueError("digits must be positive")
+    normalized = re.sub(r"[\s-]", "", key).rstrip("=").upper()
+    padded = normalized + "=" * ((8 - len(normalized)) % 8)
+    key_bytes = base64.b32decode(padded)
     counter_bytes = struct.pack(">Q", counter)
     mac = hmac.new(key_bytes, counter_bytes, digest).digest()
     offset = mac[-1] & 0x0F
-    binary = struct.unpack(">L", mac[offset : offset + 4])[0] & 0x7FFFFFFF  # type: ignore[index]
-    return str(binary)[-digits:].zfill(digits)  # type: ignore[index]
+    binary = struct.unpack(">L", mac[offset : offset + 4])[0] & 0x7FFFFFFF
+    code = binary % (10**digits)
+    return f"{code:0{digits}d}"
 
 
 def _totp(key: str, time_step: int = 30, digits: int = 6, digest: str = "sha1") -> str:
@@ -124,19 +225,29 @@ def _totp(key: str, time_step: int = 30, digits: int = 6, digest: str = "sha1") 
 
 
 def _safe_eval_math(expr: str) -> int | None:
-    """安全计算简单数学表达式 (仅支持 +, -, *, /)"""
+    """安全计算简单数学表达式 (仅支持 +, -, *, / 与一元正负号)"""
     ops: dict[Any, Callable[[Any, Any], Any]] = {
         ast.Add: operator.add,
         ast.Sub: operator.sub,
         ast.Mult: operator.mul,
         ast.Div: operator.floordiv,
     }
+    unary_ops: dict[Any, Callable[[Any], Any]] = {
+        ast.UAdd: operator.pos,
+        ast.USub: operator.neg,
+    }
 
     def _eval(node):
         if isinstance(node, ast.Constant):
-            return node.value
+            if isinstance(node.value, (int, float)) and not isinstance(
+                node.value, bool
+            ):
+                return node.value
+            raise ValueError("Unsupported constant")
         if isinstance(node, ast.BinOp) and type(node.op) in ops:
             return ops[type(node.op)](_eval(node.left), _eval(node.right))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in unary_ops:
+            return unary_ops[type(node.op)](_eval(node.operand))
         raise ValueError("Unsupported expression")
 
     try:
@@ -167,6 +278,468 @@ def _try_solve_math(raw: str) -> str | None:
     return None
 
 
+def _find_earliest_renewal_date(server_list: list[dict]) -> str | None:
+    """从服务器列表中查找最早的有效续约日期。"""
+    earliest_date: str | None = None
+    for server in server_list:
+        server_date = server.get("date")
+        if server_date and server_date != UNKNOWN_DATE:
+            if earliest_date is None or server_date < earliest_date:
+                earliest_date = server_date
+    return earliest_date
+
+
+def _sanitize_debug_html(html: str) -> str:
+    """脱敏调试页面 HTML，移除邮箱、会话标识与隐藏表单值。"""
+
+    def _redact_input_tag(match: re.Match) -> str:
+        tag = match.group(0)
+        if not re.search(r"""type\s*=\s*["']?hidden["']?""", tag, flags=re.I):
+            return tag
+        return re.sub(
+            r"""(value\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s>]+)""",
+            r'\1"***"',
+            tag,
+            flags=re.I,
+        )
+
+    sanitized = re.sub(r"<input\b[^>]*>", _redact_input_tag, html, flags=re.I)
+    sanitized = re.sub(
+        r"[a-zA-Z0-9._%+-]{1,64}@(?:[a-zA-Z0-9-]{1,63}\.){1,10}[a-zA-Z]{2,24}",
+        "***@***",
+        sanitized,
+    )
+    sanitized = re.sub(
+        r"""(["']?\b(?:sess_id|PHPSESSID)\b["']?\s*[=:]\s*["']?)([a-z0-9._~%+-]+)""",
+        r"\1***",
+        sanitized,
+        flags=re.I,
+    )
+    return sanitized
+
+
+class EmailNotifier:
+    """状态通知邮件发送器。"""
+
+    def __init__(
+        self, config: BotConfig, log_fn: Callable[[str, LogLevel], None]
+    ) -> None:
+        self.config = config
+        self.log_fn = log_fn
+
+    def send_status_email(self, subject_status: str, log_messages: list[str]) -> None:
+        """发送状态通知邮件。"""
+        if not (
+            self.config.notification_email
+            and self.config.email_username
+            and self.config.email_password
+        ):
+            self.log_fn(
+                "邮件通知所需的一个或多个Secrets未设置，跳过发送邮件。",
+                LogLevel.INFO,
+            )
+            return
+        if not self.config.smtp_host:
+            self.log_fn("无法推断 SMTP 服务器地址，跳过发送邮件。", LogLevel.INFO)
+            return
+        self.log_fn("正在准备发送状态通知邮件...", LogLevel.INFO)
+        sender = self.config.email_username
+        recipient = self.config.notification_email
+        subject = f"Euserv 续约脚本运行报告 - {subject_status}"
+        body = "Euserv 自动续约脚本本次运行的详细日志如下：\n\n" + "\n".join(
+            log_messages
+        )
+        msg = MIMEText(body, "plain", "utf-8")
+        msg["Subject"] = subject
+        msg["From"] = sender
+        msg["To"] = recipient
+        try:
+            if self.config.smtp_port == 465:
+                with smtplib.SMTP_SSL(
+                    self.config.smtp_host,
+                    self.config.smtp_port,
+                    timeout=HTTP_TIMEOUT_SECONDS,
+                ) as server:
+                    server.login(
+                        self.config.email_username, self.config.email_password
+                    )
+                    server.sendmail(
+                        self.config.email_username, [recipient], msg.as_string()
+                    )
+            else:
+                with smtplib.SMTP(
+                    self.config.smtp_host,
+                    self.config.smtp_port,
+                    timeout=HTTP_TIMEOUT_SECONDS,
+                ) as server:
+                    server.ehlo()
+                    server.starttls()
+                    server.ehlo()
+                    server.login(
+                        self.config.email_username, self.config.email_password
+                    )
+                    server.sendmail(
+                        self.config.email_username, [recipient], msg.as_string()
+                    )
+            self.log_fn("状态通知邮件已成功发送！", LogLevel.CELEBRATION)
+        except (smtplib.SMTPException, OSError) as e:
+            self.log_fn(f"发送邮件失败: {e}", LogLevel.ERROR)
+
+
+class CaptchaSolver:
+    """验证码识别器 (本地 ddddocr + TrueCaptcha API)。"""
+
+    def __init__(
+        self, config: BotConfig, log_fn: Callable[[str, LogLevel], None]
+    ) -> None:
+        self.config = config
+        self.log_fn = log_fn
+        self._ocr = None  # OCR 实例懒加载
+
+    def _get_ocr(self):
+        """获取或创建 OCR 实例（懒加载单例）"""
+        if self._ocr is None:
+            import ddddocr
+
+            self._ocr = ddddocr.DdddOcr(show_ad=False)
+            self._ocr.set_ranges("0123456789+-xX*/=")
+        return self._ocr
+
+    def prewarm_ocr(self, get_ocr: Callable[[], Any] | None = None) -> None:
+        """预加载 OCR 模型，减少首次识别延迟"""
+        self.log_fn("正在预加载 OCR 模型...", LogLevel.PROGRESS)
+        try:
+            (get_ocr or self._get_ocr)()
+            self.log_fn("OCR 模型预加载完成", LogLevel.SUCCESS)
+        except Exception as e:
+            self.log_fn(f"OCR 预加载失败 (将在需要时重试): {e}", LogLevel.WARNING)
+
+    def _solve_captcha_local(
+        self, image_bytes: bytes, ocr: Any = None
+    ) -> str | None:
+        """使用本地 ddddocr 识别验证码"""
+        if ocr is None:
+            ocr = self._get_ocr()
+        captcha_text = ocr.classification(image_bytes)
+
+        if not captcha_text:
+            return None
+
+        # 尝试作为数学表达式计算
+        result = _try_solve_math(captcha_text)
+        return result if result else captcha_text
+
+    def _parse_api_response(
+        self, result_data: Any, attempt: int, max_retries: int
+    ) -> tuple[bool, str | None]:
+        """解析 TrueCaptcha API 响应，返回 (是否终止重试, 识别结果)。"""
+        if not isinstance(result_data, dict):
+            self.log_fn(
+                f"API返回格式异常 (尝试 {attempt + 1}/{max_retries})",
+                LogLevel.WARNING,
+            )
+            return False, None
+
+        if result_data.get("status") == "error":
+            self.log_fn(
+                f"API返回错误: {result_data.get('message')}", LogLevel.INFO
+            )
+            return True, None
+
+        captcha_text = result_data.get("result")
+        if captcha_text:
+            result = _try_solve_math(captcha_text)
+            return True, (result if result else captcha_text)
+
+        self.log_fn(
+            f"API未返回识别结果 (尝试 {attempt + 1}/{max_retries})",
+            LogLevel.WARNING,
+        )
+        return False, None
+
+    def _solve_captcha_api(self, image_bytes: bytes) -> str | None:
+        """使用 TrueCaptcha API 识别验证码"""
+        encoded_string = base64.b64encode(image_bytes).decode("ascii")
+
+        data = {
+            "userid": self.config.captcha_userid,
+            "apikey": self.config.captcha_apikey,
+            "data": encoded_string,
+        }
+
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                # 使用全局 requests.post 而非 session.post，
+                # 避免将 EUserv 的 cookies 发送到第三方 API
+                api_response = requests.post(
+                    url=TRUECAPTCHA_API_URL, json=data, timeout=API_TIMEOUT_SECONDS
+                )
+                api_response.raise_for_status()
+                should_stop, value = self._parse_api_response(
+                    api_response.json(), attempt, max_retries
+                )
+                if should_stop:
+                    return value
+            except requests.RequestException as e:
+                self.log_fn(
+                    f"API请求失败 (尝试 {attempt + 1}/{max_retries}): {e}",
+                    LogLevel.INFO,
+                )
+            if attempt < max_retries - 1:
+                time.sleep(RETRY_DELAY_SECONDS)
+
+        return None
+
+    def solve(
+        self,
+        image_bytes: bytes,
+        attempt: int = 1,
+        solve_local: Callable[[bytes], str | None] | None = None,
+        solve_api: Callable[[bytes], str | None] | None = None,
+    ) -> str:
+        """双保险验证码识别：本地优先，第3次尝试起强制使用API兜底"""
+        local_fn = solve_local or self._solve_captcha_local
+        api_fn = solve_api or self._solve_captcha_api
+
+        api_tried = False
+        # 如果是第3次（或更多次）尝试，且配置了 API，则直接使用 API
+        if (
+            attempt >= 3
+            and self.config.captcha_userid
+            and self.config.captcha_apikey
+        ):
+            self.log_fn(
+                f"检测到第 {attempt} 次登录尝试，为保证成功率，直接切换到 TrueCaptcha API...",
+                LogLevel.INFO,
+            )
+            api_tried = True
+            result = api_fn(image_bytes)
+            if result:
+                self.log_fn(f"API 识别成功: {result}", LogLevel.INFO)
+                return result
+
+        # 否则优先尝试本地 OCR
+        self.log_fn("正在使用本地 OCR (ddddocr) 识别验证码...", LogLevel.INFO)
+        try:
+            result = local_fn(image_bytes)
+            if result:
+                self.log_fn(f"本地 OCR 识别成功: {result}", LogLevel.INFO)
+                return result
+        except Exception as e:
+            self.log_fn(f"本地 OCR 识别报错: {e}", LogLevel.INFO)
+
+        if api_tried:
+            raise CaptchaError("本地 OCR 和 TrueCaptcha API 均无法识别验证码")
+
+        # 如果本地识别失败，回退到 API
+        self.log_fn(
+            "本地 OCR 识别失败，尝试切换到 TrueCaptcha API...", LogLevel.INFO
+        )
+        if self.config.captcha_userid and self.config.captcha_apikey:
+            result = api_fn(image_bytes)
+            if result:
+                self.log_fn(f"API 识别成功: {result}", LogLevel.INFO)
+                return result
+            raise CaptchaError("TrueCaptcha API 也无法识别验证码")
+        raise CaptchaError("本地 OCR 识别失败且未配置 API 凭据")
+
+
+class ImapPinClient:
+    """IMAP PIN 邮件检索客户端。"""
+
+    def __init__(
+        self, config: BotConfig, log_fn: Callable[[str, LogLevel], None]
+    ) -> None:
+        self.config = config
+        self.log_fn = log_fn
+
+    @staticmethod
+    def build_pin_search_criteria() -> str:
+        """构造 PIN 邮件搜索条件，SINCE 取昨天以兼容跨时区与 00:00 UTC 执行。"""
+        since_str = _format_imap_date(date.today() - timedelta(days=1))
+        return (
+            f'(SINCE "{since_str}" FROM "no-reply@euserv.com" '
+            'SUBJECT "EUserv - PIN for the Confirmation of a Security Check")'
+        )
+
+    def get_latest_pin_email_uid(self, search_criteria: str) -> int:
+        """获取当前邮箱中符合条件的最新邮件 UID，无匹配时返回 0。"""
+        mail: imaplib.IMAP4_SSL | None = None
+        try:
+            mail = imaplib.IMAP4_SSL(
+                self.config.email_host or "imap.gmail.com",
+                timeout=HTTP_TIMEOUT_SECONDS,
+            )
+            mail.login(
+                self.config.email_username or "", self.config.email_password or ""
+            )
+            mail.select("inbox")
+            status, messages = mail.uid("search", None, search_criteria)
+            if status != "OK" or not messages or not messages[0]:
+                return 0
+            uids: list[int] = []
+            for token in messages[0].split():
+                try:
+                    uids.append(int(token))
+                except (TypeError, ValueError):
+                    continue
+            return max(uids) if uids else 0
+        finally:
+            if mail is not None:
+                try:
+                    mail.logout()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _decode_email_part(part: Message) -> str:
+        """解码单个邮件分段的文本内容。"""
+        charset = part.get_content_charset() or "utf-8"
+        payload = part.get_payload(decode=True)
+        if payload is None:
+            return ""
+        if isinstance(payload, bytes):
+            return payload.decode(charset, errors="replace")
+        return str(payload)
+
+    @staticmethod
+    def _is_email_attachment(part: Message) -> bool:
+        """判断邮件分段是否为附件。"""
+        return "attachment" in (part.get("Content-Disposition") or "").lower()
+
+    @staticmethod
+    def extract_email_body(msg: Message) -> str:
+        """从邮件消息中提取正文内容 (跳过附件并支持 HTML 回退)"""
+        if not msg.is_multipart():
+            return ImapPinClient._decode_email_part(msg)
+
+        html_body: str | None = None
+        for part in msg.walk():
+            if part.is_multipart() or ImapPinClient._is_email_attachment(part):
+                continue
+            content_type = part.get_content_type()
+            if content_type == "text/plain":
+                return ImapPinClient._decode_email_part(part)
+            if content_type == "text/html" and html_body is None:
+                html_body = ImapPinClient._decode_email_part(part)
+        if html_body is not None:
+            return BeautifulSoup(html_body, HTML_PARSER).get_text("\n")
+        return ""
+
+    def fetch_pin_from_email(
+        self,
+        mail: imaplib.IMAP4_SSL,
+        search_criteria: str,
+        min_uid: int = 0,
+    ) -> str | None:
+        """从邮箱中搜索并提取PIN码 (仅接受 UID 大于 min_uid 的邮件)"""
+        status, messages = mail.uid("search", None, search_criteria)
+        if status != "OK" or not messages or not messages[0]:
+            return None
+
+        uids: list[int] = []
+        for token in messages[0].split():
+            try:
+                uid = int(token)
+            except (TypeError, ValueError):
+                continue
+            if uid > min_uid:
+                uids.append(uid)
+        if not uids:
+            return None
+
+        latest_uid = str(max(uids))
+        _, data = mail.uid("fetch", latest_uid, "(RFC822)")
+        if not data:
+            return None
+        raw_data = None
+        for item in data:
+            if (
+                isinstance(item, tuple)
+                and len(item) > 1
+                and isinstance(item[1], bytes)
+            ):
+                raw_data = item[1]
+                break
+        if raw_data is None:
+            return None
+        msg = email.message_from_bytes(raw_data)
+        body = self.extract_email_body(msg)
+
+        pin_match = re.search(r"PIN:\s*\n?(\d{6})", body, re.IGNORECASE)
+        if pin_match:
+            return pin_match.group(1)
+        return None
+
+    def try_fetch_pin_once(
+        self, search_criteria: str, min_uid: int = 0
+    ) -> str | None:
+        """单次尝试从 Gmail 获取 PIN 码"""
+        mail = imaplib.IMAP4_SSL(
+            self.config.email_host or "imap.gmail.com",
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
+        try:
+            mail.login(
+                self.config.email_username or "", self.config.email_password or ""
+            )
+            mail.select("inbox")
+            pin = self.fetch_pin_from_email(mail, search_criteria, min_uid=min_uid)
+            if pin:
+                self.log_fn(
+                    f"成功从Gmail获取PIN码: ****{str(pin)[-2:]}", LogLevel.INFO
+                )
+                return pin
+        finally:
+            try:
+                mail.logout()
+            except Exception:
+                pass
+        return None
+
+    def get_pin(
+        self,
+        min_uid: int = 0,
+        fetch_once: Callable[..., str | None] | None = None,
+    ) -> str:
+        """从Gmail获取PIN码"""
+        self.log_fn("正在连接Gmail获取PIN码...", LogLevel.INFO)
+        search_criteria = self.build_pin_search_criteria()
+        fetch_fn = fetch_once or self.try_fetch_pin_once
+
+        last_error: Exception | None = None
+        for i in range(EMAIL_MAX_RETRIES):
+            try:
+                pin = fetch_fn(search_criteria, min_uid=min_uid)
+                if pin:
+                    return pin
+                if i < EMAIL_MAX_RETRIES - 1:
+                    self.log_fn(
+                        f"第{i + 1}次尝试：未找到PIN邮件，等待{EMAIL_CHECK_INTERVAL}秒...",
+                        LogLevel.INFO,
+                    )
+                    time.sleep(EMAIL_CHECK_INTERVAL)
+                else:
+                    self.log_fn(
+                        f"第{i + 1}次尝试：未找到PIN邮件。", LogLevel.INFO
+                    )
+            except (imaplib.IMAP4.error, OSError) as e:
+                last_error = e
+                self.log_fn(
+                    f"获取PIN码时发生错误 (尝试 {i + 1}/{EMAIL_MAX_RETRIES}): {e}",
+                    LogLevel.INFO,
+                )
+                if i < EMAIL_MAX_RETRIES - 1:
+                    self.log_fn(
+                        f"将在 {EMAIL_CHECK_INTERVAL} 秒后重试...", LogLevel.INFO
+                    )
+                    time.sleep(EMAIL_CHECK_INTERVAL)
+        if last_error:
+            raise PinRetrievalError(f"邮件连接错误: {last_error}") from last_error
+        raise PinRetrievalError("多次尝试后仍无法获取PIN码邮件。")
+
+
 class RenewalBot:
     """
     Euserv VPS 自动续期机器人类。
@@ -174,17 +747,29 @@ class RenewalBot:
     封装了所有业务逻辑和状态，提供更好的可测试性和可维护性。
     """
 
-    def __init__(self):
+    def __init__(self, config: BotConfig | None = None):
         """初始化机器人实例。"""
+        self.config = config if config is not None else BotConfig.from_env()
         self.log_messages: list[str] = []
         self.current_login_attempt = 1
         self.session: requests.Session | None = None
         self.sess_id: str | None = None
-        self._ocr = None  # OCR 实例懒加载
+        self._captcha_solver = CaptchaSolver(self.config, self.log)
+        self._email_notifier = EmailNotifier(self.config, self.log)
+        self._pin_client = ImapPinClient(self.config, self.log)
+
+    @property
+    def _ocr(self):
+        """OCR 实例（转发到 CaptchaSolver，保持向后兼容）。"""
+        return self._captcha_solver._ocr
+
+    @_ocr.setter
+    def _ocr(self, value) -> None:
+        self._captcha_solver._ocr = value
 
     def _cleanup(self) -> None:
         """清理资源，关闭 HTTP Session"""
-        if self.session:
+        if self.session is not None:
             self.session.close()
             self.session = None
 
@@ -201,11 +786,11 @@ class RenewalBot:
     def validate_config(self) -> tuple[bool, list[str]]:
         """验证必需配置，返回 (是否通过, 缺失项列表)。"""
         required = {
-            "EUSERV_USERNAME": EUSERV_USERNAME,
-            "EUSERV_PASSWORD": EUSERV_PASSWORD,
-            "EMAIL_HOST": EMAIL_HOST,
-            "EMAIL_USERNAME": EMAIL_USERNAME,
-            "EMAIL_PASSWORD": EMAIL_PASSWORD,
+            "EUSERV_USERNAME": self.config.euserv_username,
+            "EUSERV_PASSWORD": self.config.euserv_password,
+            "EMAIL_HOST": self.config.email_host,
+            "EMAIL_USERNAME": self.config.email_username,
+            "EMAIL_PASSWORD": self.config.email_password,
         }
         missing = [k for k, v in required.items() if not v]
         return len(missing) == 0, missing
@@ -214,144 +799,52 @@ class RenewalBot:
 
     def send_status_email(self, subject_status: str) -> None:
         """发送状态通知邮件。"""
-        if not (NOTIFICATION_EMAIL and EMAIL_USERNAME and EMAIL_PASSWORD):
-            self.log("邮件通知所需的一个或多个Secrets未设置，跳过发送邮件。")
-            return
-        if not SMTP_HOST:
-            self.log("无法推断 SMTP 服务器地址，跳过发送邮件。")
-            return
-        self.log("正在准备发送状态通知邮件...")
-        sender = EMAIL_USERNAME
-        recipient = NOTIFICATION_EMAIL
-        subject = f"Euserv 续约脚本运行报告 - {subject_status}"
-        body = "Euserv 自动续约脚本本次运行的详细日志如下：\n\n" + "\n".join(
-            self.log_messages
-        )
-        msg = MIMEText(body, "plain", "utf-8")
-        msg["Subject"] = subject
-        msg["From"] = sender
-        msg["To"] = recipient
-        try:
-            server = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=HTTP_TIMEOUT_SECONDS)
-            server.starttls()
-            server.login(EMAIL_USERNAME, EMAIL_PASSWORD)
-            server.sendmail(EMAIL_USERNAME, [recipient], msg.as_string())
-            server.quit()
-            self.log("状态通知邮件已成功发送！", LogLevel.CELEBRATION)
-        except smtplib.SMTPException as e:
-            self.log(f"发送邮件失败: {e}", LogLevel.ERROR)
+        self._email_notifier.send_status_email(subject_status, self.log_messages)
 
     # ==================== OCR 相关 ====================
 
     def _get_ocr(self):
         """获取或创建 OCR 实例（懒加载单例）"""
-        if self._ocr is None:
-            import ddddocr
-
-            self._ocr = ddddocr.DdddOcr(show_ad=False)
-        return self._ocr
+        return self._captcha_solver._get_ocr()
 
     def prewarm_ocr(self) -> None:
         """预加载 OCR 模型，减少首次识别延迟"""
-        self.log("正在预加载 OCR 模型...", LogLevel.PROGRESS)
-        try:
-            self._get_ocr()
-            self.log("OCR 模型预加载完成", LogLevel.SUCCESS)
-        except Exception as e:
-            self.log(f"OCR 预加载失败 (将在需要时重试): {e}", LogLevel.WARNING)
+        self._captcha_solver.prewarm_ocr(get_ocr=self._get_ocr)
 
     def _solve_captcha_local(self, image_bytes: bytes) -> str | None:
         """使用本地 ddddocr 识别验证码"""
-        ocr = self._get_ocr()
-        # 限制字符集为数字和运算符，提高数学验证码识别率
-        ocr.set_ranges("0123456789+-x/=")
-        captcha_text = ocr.classification(image_bytes)
-
-        if not captcha_text:
-            return None
-
-        # 尝试作为数学表达式计算
-        result = _try_solve_math(captcha_text)
-        return result if result else captcha_text
+        return self._captcha_solver._solve_captcha_local(
+            image_bytes, ocr=self._get_ocr()
+        )
 
     def _solve_captcha_api(self, image_bytes: bytes) -> str | None:
         """使用 TrueCaptcha API 识别验证码"""
-        encoded_string = base64.b64encode(image_bytes).decode("ascii")
-
-        data = {
-            "userid": CAPTCHA_USERID,
-            "apikey": CAPTCHA_APIKEY,
-            "data": encoded_string,
-        }
-
-        max_retries = 3
-        for attempt in range(max_retries):
-            try:
-                # 使用全局 requests.post 而非 self.session.post，
-                # 避免将 EUserv 的 cookies 发送到第三方 API
-                api_response = requests.post(
-                    url=TRUECAPTCHA_API_URL, json=data, timeout=API_TIMEOUT_SECONDS
-                )
-                api_response.raise_for_status()
-                result_data = api_response.json()
-
-                if result_data.get("status") == "error":
-                    self.log(f"API返回错误: {result_data.get('message')}")
-                    return None
-
-                captcha_text = result_data.get("result")
-                if captcha_text:
-                    # 使用统一的数学表达式求解
-                    result = _try_solve_math(captcha_text)
-                    return result if result else captcha_text
-
-            except requests.RequestException as e:
-                self.log(f"API请求失败 (尝试 {attempt + 1}/{max_retries}): {e}")
-                if attempt < max_retries - 1:
-                    time.sleep(RETRY_DELAY_SECONDS)
-
-        return None
+        return self._captcha_solver._solve_captcha_api(image_bytes)
 
     def _solve_captcha(self, image_bytes: bytes) -> str:
         """双保险验证码识别：本地优先，第3次尝试起强制使用API兜底"""
-
-        # 如果是第3次（或更多次）尝试，且配置了 API，则直接使用 API
-        if self.current_login_attempt >= 3 and CAPTCHA_USERID and CAPTCHA_APIKEY:
-            self.log(
-                f"检测到第 {self.current_login_attempt} 次登录尝试，为保证成功率，直接切换到 TrueCaptcha API..."
-            )
-            result = self._solve_captcha_api(image_bytes)
-            if result:
-                self.log(f"API 识别成功: {result}")
-                return result
-
-        # 否则优先尝试本地 OCR
-        self.log("正在使用本地 OCR (ddddocr) 识别验证码...")
-        try:
-            result = self._solve_captcha_local(image_bytes)
-            if result:
-                self.log(f"本地 OCR 识别成功: {result}")
-                return result
-        except Exception as e:
-            self.log(f"本地 OCR 识别报错: {e}")
-
-        # 如果本地识别失败，回退到 API
-        self.log("本地 OCR 识别失败，尝试切换到 TrueCaptcha API...")
-        if CAPTCHA_USERID and CAPTCHA_APIKEY:
-            result = self._solve_captcha_api(image_bytes)
-            if result:
-                self.log(f"API 识别成功: {result}")
-                return result
-            raise CaptchaError("TrueCaptcha API 也无法识别验证码")
-        else:
-            raise CaptchaError("本地 OCR 识别失败且未配置 API 凭据")
+        return self._captcha_solver.solve(
+            image_bytes,
+            attempt=self.current_login_attempt,
+            solve_local=self._solve_captcha_local,
+            solve_api=self._solve_captcha_api,
+        )
 
     # ==================== 验证码和2FA处理 ====================
 
-    def _handle_captcha(self, url: str, captcha_image_url: str, headers: dict) -> requests.Response | None:
+    def _require_session(self) -> requests.Session:
+        """返回当前 HTTP 会话，未初始化时抛出 LoginError。"""
+        if self.session is None:
+            raise LoginError("HTTP 会话未初始化")
+        return self.session
+
+    def _handle_captcha(
+        self, url: str, captcha_image_url: str, headers: dict
+    ) -> requests.Response | None:
         """处理图片验证码，返回更新后的响应"""
         self.log("检测到图片验证码，正在处理...")
-        image_res = self.session.get(
+        session = self._require_session()
+        image_res = session.get(
             captcha_image_url,
             headers={"user-agent": USER_AGENT},
             timeout=HTTP_TIMEOUT_SECONDS,
@@ -363,15 +856,16 @@ class RenewalBot:
 
         self.log(f"验证码计算结果是: {captcha_code}")
         post_data = {
-            "email": EUSERV_USERNAME,
-            "password": EUSERV_PASSWORD,
+            "email": self.config.euserv_username,
+            "password": self.config.euserv_password,
             "subaction": "login",
             "sess_id": self.sess_id,
             "captcha_code": str(captcha_code),
         }
-        response = self.session.post(
+        response = session.post(
             url, headers=headers, data=post_data, timeout=HTTP_TIMEOUT_SECONDS
         )
+        response.raise_for_status()
 
         if CAPTCHA_PROMPT in response.text:
             self.log("图片验证码验证失败")
@@ -391,25 +885,31 @@ class RenewalBot:
     def _handle_2fa(self, response_text: str) -> requests.Response | None:
         """处理2FA验证，返回更新后的响应"""
         self.log("检测到需要2FA验证")
-        if not EUSERV_2FA:
+        if not self.config.euserv_2fa:
             self.log("未配置EUSERV_2FA Secret，无法进行2FA登录。")
             return None
 
-        two_fa_code = _totp(EUSERV_2FA)
-        self.log(f"已生成2FA动态密码: ****{two_fa_code[-2:]}")  # type: ignore[index]
+        two_fa_code = _totp(self.config.euserv_2fa)
+        self.log(f"已生成2FA动态密码: ****{two_fa_code[-2:]}")
 
-        soup = BeautifulSoup(response_text, "html.parser")
+        soup = BeautifulSoup(response_text, HTML_PARSER)
         hidden_inputs = soup.find_all("input", type="hidden")
-        two_fa_data = {inp["name"]: inp.get("value", "") for inp in hidden_inputs}
+        two_fa_data = {
+            str(inp["name"]): str(inp.get("value", ""))
+            for inp in hidden_inputs
+            if inp.get("name")
+        }
         two_fa_data["pin"] = two_fa_code
 
-        response = self.session.post(
+        session = self._require_session()
+        response = session.post(
             EUSERV_BASE_URL,
             headers={"user-agent": USER_AGENT, "origin": EUSERV_ORIGIN},
             data=two_fa_data,
             timeout=HTTP_TIMEOUT_SECONDS,
         )
-        if TWO_FA_PROMPT in response.text:
+        response.raise_for_status()
+        if any(p in response.text for p in TWO_FA_PROMPTS):
             self.log("2FA验证失败")
             return None
         self.log("2FA验证通过")
@@ -438,17 +938,18 @@ class RenewalBot:
     def _perform_login(self) -> None:
         """执行登录流程，包含重试逻辑。成功后设置 self.sess_id 和 self.session。"""
         headers = {"user-agent": USER_AGENT, "origin": EUSERV_ORIGIN}
-        self.session = requests.Session()
+        session = requests.Session()
+        self.session = session
 
-        # 配置自动重试策略 (仅对连接错误和 5xx 状态码重试)
+        # 配置自动重试策略 (仅对连接错误和 5xx 状态码重试，且仅针对幂等方法)
         retry_strategy = Retry(
             total=2,
             backoff_factor=1,
             status_forcelist=[500, 502, 503, 504],
-            allowed_methods=["GET", "POST"],
+            allowed_methods=["GET", "HEAD"],
         )
         adapter = HTTPAdapter(max_retries=retry_strategy)
-        self.session.mount("https://", adapter)
+        session.mount("https://", adapter)
 
         for attempt in range(LOGIN_MAX_RETRY_COUNT):
             self.current_login_attempt = attempt + 1
@@ -459,14 +960,15 @@ class RenewalBot:
             try:
                 if self._attempt_login(headers):
                     return
-            except (requests.RequestException, ValueError) as e:
+            except (requests.RequestException, ValueError, CaptchaError) as e:
                 self.log(f"登录尝试失败: {e}")
 
         raise LoginError("登录失败次数过多，退出脚本。")
 
     def _attempt_login(self, headers: dict) -> bool:
         """单次登录尝试，成功返回 True 并设置 self.sess_id/self.session。"""
-        sess_res = self.session.get(
+        session = self._require_session()
+        sess_res = session.get(
             EUSERV_BASE_URL, headers=headers, timeout=HTTP_TIMEOUT_SECONDS
         )
         sess_res.raise_for_status()
@@ -478,21 +980,21 @@ class RenewalBot:
         self.sess_id = sess_id
 
         # 模拟浏览器行为：请求 logo 以获取完整的 Cookie 链
-        self.session.get(
+        session.get(
             f"{EUSERV_ORIGIN}/pic/logo_small.png",
             headers=headers,
             timeout=HTTP_TIMEOUT_SECONDS,
         )
 
         login_data = {
-            "email": EUSERV_USERNAME,
-            "password": EUSERV_PASSWORD,
+            "email": self.config.euserv_username,
+            "password": self.config.euserv_password,
             "form_selected_language": "en",
             "Submit": "Login",
             "subaction": "login",
             "sess_id": sess_id,
         }
-        response = self.session.post(
+        response = session.post(
             EUSERV_BASE_URL,
             headers=headers,
             data=login_data,
@@ -511,7 +1013,7 @@ class RenewalBot:
                 return False
 
         # 处理2FA
-        if TWO_FA_PROMPT in response.text:
+        if any(p in response.text for p in TWO_FA_PROMPTS):
             response = self._handle_2fa(response.text)
             if response is None:
                 return False
@@ -528,88 +1030,41 @@ class RenewalBot:
     @staticmethod
     def _extract_email_body(msg: Message) -> str:
         """从邮件消息中提取正文内容"""
-        def _decode_payload(part: Message) -> str:
-            charset = part.get_content_charset() or "utf-8"
-            payload = part.get_payload(decode=True)
-            if payload is None:
-                return ""
-            if isinstance(payload, bytes):
-                return payload.decode(charset, errors="replace")
-            return str(payload)
-
-        if msg.is_multipart():
-            for part in msg.walk():
-                if part.get_content_type() == "text/plain":
-                    return _decode_payload(part)
-            return ""
-        return _decode_payload(msg)
+        return ImapPinClient.extract_email_body(msg)
 
     def _fetch_pin_from_email(
-        self, mail: imaplib.IMAP4_SSL, search_criteria: str
+        self,
+        mail: imaplib.IMAP4_SSL,
+        search_criteria: str,
+        min_uid: int = 0,
     ) -> str | None:
-        """从邮箱中搜索并提取PIN码"""
-        status, messages = mail.search(None, search_criteria)
-        if status != "OK" or not messages[0]:
-            return None
+        """从邮箱中搜索并提取PIN码 (仅接受 UID 大于 min_uid 的邮件)"""
+        return self._pin_client.fetch_pin_from_email(
+            mail, search_criteria, min_uid=min_uid
+        )
 
-        latest_email_id = messages[0].split()[-1]
-        _, data = mail.fetch(latest_email_id, "(RFC822)")
-        if not data or not data[0] or not isinstance(data[0], tuple):
-            return None
-        raw_data = data[0][1]  # type: ignore
-        if not isinstance(raw_data, bytes):
-            return None
-        raw_email = raw_data.decode("utf-8")
-        msg = email.message_from_string(raw_email)
-        body = self._extract_email_body(msg)
-
-        pin_match = re.search(r"PIN:\s*\n?(\d{6})", body, re.IGNORECASE)
-        if pin_match:
-            return pin_match.group(1)
-        return None
-
-    def _try_fetch_pin_once(self, search_criteria: str) -> str | None:
+    def _try_fetch_pin_once(
+        self, search_criteria: str, min_uid: int = 0
+    ) -> str | None:
         """单次尝试从 Gmail 获取 PIN 码"""
-        mail = imaplib.IMAP4_SSL(EMAIL_HOST or "imap.gmail.com")
-        try:
-            mail.login(EMAIL_USERNAME or "", EMAIL_PASSWORD or "")
-            mail.select("inbox")
-            pin = self._fetch_pin_from_email(mail, search_criteria)
-            if pin:
-                self.log(f"成功从Gmail获取PIN码: ****{str(pin)[-2:]}")  # type: ignore[index]
-                return pin
-        finally:
-            try:
-                mail.logout()
-            except Exception:
-                pass
-        return None
+        return self._pin_client.try_fetch_pin_once(
+            search_criteria, min_uid=min_uid
+        )
 
-    def _get_pin_from_gmail(self) -> str:
+    @staticmethod
+    def _build_pin_search_criteria() -> str:
+        """构造 PIN 邮件搜索条件，SINCE 取昨天以兼容跨时区与 00:00 UTC 执行。"""
+        return ImapPinClient.build_pin_search_criteria()
+
+    def _get_latest_pin_email_uid(self, search_criteria: str) -> int:
+        """获取当前邮箱中符合条件的最新邮件 UID，无匹配时返回 0。"""
+        return self._pin_client.get_latest_pin_email_uid(search_criteria)
+
+    def _get_pin_from_gmail(self, min_uid: int = 0) -> str:
         """从Gmail获取PIN码"""
-        self.log("正在连接Gmail获取PIN码...")
-        today_str = date.today().strftime("%d-%b-%Y")
-        search_criteria = f'(SINCE "{today_str}" FROM "no-reply@euserv.com" SUBJECT "EUserv - PIN for the Confirmation of a Security Check")'
-
-        last_error: Exception | None = None
-        for i in range(EMAIL_MAX_RETRIES):
-            try:
-                pin = self._try_fetch_pin_once(search_criteria)
-                if pin:
-                    return pin
-                self.log(f"第{i + 1}次尝试：未找到PIN邮件，等待{EMAIL_CHECK_INTERVAL}秒...")
-                time.sleep(EMAIL_CHECK_INTERVAL)
-            except (imaplib.IMAP4.error, OSError) as e:
-                last_error = e
-                self.log(f"获取PIN码时发生错误 (尝试 {i + 1}/{EMAIL_MAX_RETRIES}): {e}")
-                if i < EMAIL_MAX_RETRIES - 1:
-                    self.log(f"将在 {EMAIL_CHECK_INTERVAL} 秒后重试...")
-                    time.sleep(EMAIL_CHECK_INTERVAL)
-        if last_error:
-            if isinstance(last_error, Exception):
-                raise PinRetrievalError(f"邮件连接错误: {last_error}") from last_error
-            raise PinRetrievalError(f"邮件连接错误: {last_error}")
-        raise PinRetrievalError("多次尝试后仍无法获取PIN码邮件。")
+        return self._pin_client.get_pin(
+            min_uid=min_uid, fetch_once=self._try_fetch_pin_once
+        )
 
     # ==================== 服务器列表 ====================
 
@@ -626,19 +1081,34 @@ class RenewalBot:
         if RENEWAL_DATE_PATTERN in action_text:
             renewal_date_match = re.search(r"\d{4}-\d{2}-\d{2}", action_text)
             renewal_date = (
-                renewal_date_match.group(0) if renewal_date_match else "未知日期"
+                renewal_date_match.group(0) if renewal_date_match else UNKNOWN_DATE
             )
             return {"id": server_id, "renewable": False, "date": renewal_date}
-        return {"id": server_id, "renewable": True, "date": None}
+        has_extend_action = (
+            "Extend contract" in action_text
+            or action_container.find(
+                ["input", "button", "a"],
+                attrs={"value": re.compile(r"Extend contract", re.I)},
+            )
+            is not None
+            or action_container.select_one(
+                "input[name='Submit'], .kc2_order_extend_contract_term_container"
+            )
+            is not None
+        )
+        if has_extend_action:
+            return {"id": server_id, "renewable": True, "date": None}
+        return None
 
     def _get_servers(self) -> list[dict]:
         """获取服务器列表及其续约状态"""
         self.log("正在访问服务器列表页面...")
         url = f"{EUSERV_BASE_URL}?sess_id={self.sess_id}"
         headers = {"user-agent": USER_AGENT}
-        f = self.session.get(url=url, headers=headers, timeout=HTTP_TIMEOUT_SECONDS)
+        session = self._require_session()
+        f = session.get(url=url, headers=headers, timeout=HTTP_TIMEOUT_SECONDS)
         f.raise_for_status()
-        soup = BeautifulSoup(f.text, "html.parser")
+        soup = BeautifulSoup(f.text, HTML_PARSER)
         selector = "#kc2_order_customer_orders_tab_content_1 .kc2_order_table.kc2_content_table tr, #kc2_order_customer_orders_tab_content_2 .kc2_order_table.kc2_content_table tr"
         matched_rows = soup.select(selector)
         server_list = [
@@ -648,13 +1118,13 @@ class RenewalBot:
 
         if not server_list:
             self.log(
-                "⚠️ 未能从页面解析出任何服务器信息，可能是页面结构变化！",
+                "未能从页面解析出任何服务器信息，可能是页面结构变化！",
                 LogLevel.WARNING,
             )
-            # 保存 HTML 用于离线调试
+            # 保存已脱敏的 HTML 用于离线调试
             try:
                 with open("debug_page.html", "w", encoding="utf-8") as debug_f:
-                    debug_f.write(f.text)
+                    debug_f.write(_sanitize_debug_html(f.text))
                 self.log("已保存页面 HTML 到 debug_page.html", LogLevel.INFO)
             except OSError as e:
                 self.log(f"保存调试页面失败: {e}", LogLevel.WARNING)
@@ -666,6 +1136,7 @@ class RenewalBot:
     def _renew(self, order_id: str) -> None:
         """执行服务器续约流程"""
         self.log(f"正在为服务器 {order_id} 触发续订流程...")
+        session = self._require_session()
         url = EUSERV_BASE_URL
         headers = {
             "user-agent": USER_AGENT,
@@ -679,22 +1150,32 @@ class RenewalBot:
             "subaction": "choose_order",
             "choose_order_subaction": "show_contract_details",
         }
-        step1 = self.session.post(
+        step1 = session.post(
             url, headers=headers, data=data1, timeout=HTTP_TIMEOUT_SECONDS
         )
         step1.raise_for_status()
+
+        # [Critical #2] 在发送 step2 前快照基线 UID，避免复用旧 PIN 邮件
+        search_criteria = self._build_pin_search_criteria()
+        try:
+            baseline_uid = self._get_latest_pin_email_uid(search_criteria)
+        except (imaplib.IMAP4.error, OSError) as e:
+            self.log(
+                f"获取基线邮件 UID 失败，将回退为 0: {e}", LogLevel.WARNING
+            )
+            baseline_uid = 0
         data2 = {
             "sess_id": self.sess_id,
             "subaction": "show_kc2_security_password_dialog",
             "prefix": "kc2_customer_contract_details_extend_contract_",
             "type": "1",
         }
-        step2 = self.session.post(
+        step2 = session.post(
             url, headers=headers, data=data2, timeout=HTTP_TIMEOUT_SECONDS
         )
         step2.raise_for_status()
         time.sleep(PIN_WAIT_SECONDS)
-        pin = self._get_pin_from_gmail()
+        pin = self._get_pin_from_gmail(min_uid=baseline_uid)
         data3 = {
             "auth": pin,
             "sess_id": self.sess_id,
@@ -703,14 +1184,17 @@ class RenewalBot:
             "type": 1,
             "ident": f"kc2_customer_contract_details_extend_contract_{order_id}",
         }
-        f = self.session.post(
+        f = session.post(
             url, headers=headers, data=data3, timeout=HTTP_TIMEOUT_SECONDS
         )
         f.raise_for_status()
         response_json = f.json()
-        if response_json.get("rs") != "success":
+        if not isinstance(response_json, dict) or response_json.get("rs") != "success":
             raise RenewalError(f"获取Token失败: {f.text}")
-        token = response_json["token"]["value"]
+        token_obj = response_json.get("token")
+        token = token_obj.get("value") if isinstance(token_obj, dict) else None
+        if not token:
+            raise RenewalError(f"响应中缺少续期 Token: {f.text}")
         self.log("成功获取续期Token")
         data4 = {
             "sess_id": self.sess_id,
@@ -718,40 +1202,56 @@ class RenewalBot:
             "subaction": "kc2_customer_contract_details_extend_contract_term",
             "token": token,
         }
-        final_res = self.session.post(
+        final_res = session.post(
             url, headers=headers, data=data4, timeout=HTTP_TIMEOUT_SECONDS
         )
         final_res.raise_for_status()
+        try:
+            final_json = final_res.json()
+        except ValueError:
+            if (
+                CAPTCHA_PROMPT in final_res.text
+                or any(p in final_res.text for p in TWO_FA_PROMPTS)
+                or 'name="subaction" value="login"' in final_res.text
+                or "Please login" in final_res.text
+            ):
+                raise RenewalError("续期提交失败: 会话已失效或返回登录页")
+        else:
+            if (
+                isinstance(final_json, dict)
+                and "rs" in final_json
+                and final_json.get("rs") != "success"
+            ):
+                raise RenewalError(f"续期提交失败: {final_res.text}")
 
     # ==================== 续期后检查 ====================
 
     def _log_non_renewable_servers(self, all_servers: list) -> None:
         """记录无需续期的服务器信息并输出下次续约日期。"""
         self.log("检测到所有服务器均无需续期。详情如下：", LogLevel.SUCCESS)
-        earliest_date = None
-        for server in all_servers:
-            if not server["renewable"]:
-                self.log(f"   - 服务器 {server['id']}: 可续约日期为 {server['date']}")
-                if server["date"] and server["date"] != "未知日期":
-                    if earliest_date is None or server["date"] < earliest_date:
-                        earliest_date = server["date"]
+        non_renewable_servers = [
+            server for server in all_servers if not server["renewable"]
+        ]
+        for server in non_renewable_servers:
+            self.log(f"   - 服务器 {server['id']}: 可续约日期为 {server['date']}")
 
-        if earliest_date and GITHUB_OUTPUT:
+        earliest_date = _find_earliest_renewal_date(non_renewable_servers)
+        if earliest_date and (self.config.github_output or GITHUB_OUTPUT):
             self._output_next_schedule(str(earliest_date))
 
     def _output_next_schedule(self, date_str: str) -> None:
         """输出下次续约日期的 cron 表达式到 GITHUB_OUTPUT。"""
         try:
-            parts = date_str.split("-")
-            if len(parts) == 3:
-                _, month, day = parts
-                cron_expr = f"0 0 {int(day)} {int(month)} *"
-                self.log(f"📅 下次续约日期: {date_str}", LogLevel.INFO)
-                self.log(f"🔄 设置下次运行 cron: {cron_expr}", LogLevel.INFO)
-
-                with open(GITHUB_OUTPUT, "a") as f:
-                    f.write(f"next_cron={cron_expr}\n")
-                    f.write(f"next_date={date_str}\n")
+            dt = date.fromisoformat(date_str)
+            cron_expr = f"0 0 {dt.day} {dt.month} *"
+            self.log(f"📅 下次续约日期: {date_str}", LogLevel.INFO)
+            self.log(f"🔄 设置下次运行 cron: {cron_expr}", LogLevel.INFO)
+            output_path = self.config.github_output or GITHUB_OUTPUT
+            if not output_path:
+                return
+            with open(output_path, "a") as f:
+                f.write(f"next_cron={cron_expr}\n")
+                f.write(f"next_date={date_str}\n")
         except (ValueError, OSError) as e:
             self.log(f"解析续约日期失败: {e}", LogLevel.WARNING)
 
@@ -768,18 +1268,20 @@ class RenewalBot:
                 self.log(
                     f"服务器 {server['id']} 的续期流程已成功提交。", LogLevel.SUCCESS
                 )
-            except (RenewalError, requests.RequestException) as e:
+            except (RenewalError, PinRetrievalError, requests.RequestException) as e:
                 self.log(
                     f"为服务器 {server['id']} 续期时发生严重错误: {e}", LogLevel.ERROR
                 )
                 all_success = False
         return all_success
 
-    def _check_post_renewal_status(self) -> None:
+    def _check_post_renewal_status(self) -> bool:
         """检查续期后的服务器状态，并显示下次续约日期。"""
         time.sleep(POST_RENEWAL_CHECK_DELAY)
         server_list = self._fetch_server_list_with_retry()
-        servers_still_to_renew = [sv["id"] for sv in server_list if sv["renewable"]]
+        servers_still_to_renew = [
+            sv["id"] for sv in server_list if sv.get("renewable")
+        ]
 
         if servers_still_to_renew:
             for server_id in servers_still_to_renew:
@@ -787,16 +1289,21 @@ class RenewalBot:
                     f"警告: 服务器 {server_id} 在续期操作后仍显示为可续约状态。",
                     LogLevel.WARNING,
                 )
-        else:
+        elif server_list:
             self.log("所有服务器均已成功续订或无需续订！", LogLevel.CELEBRATION)
+        else:
+            self.log("续期后未能获取到任何服务器信息。", LogLevel.WARNING)
 
         # 无论续约状态如何，都尝试输出下次续约日期
         self._display_next_renewal_dates(server_list)
+        return bool(server_list) and not servers_still_to_renew
 
     def _fetch_server_list_with_retry(self) -> list[dict]:
         """获取服务器列表，如果没有日期则重试一次。"""
         server_list = self._get_servers()
-        has_valid_date = any(s["date"] and s["date"] != "未知日期" for s in server_list)
+        has_valid_date = any(
+            s.get("date") and s.get("date") != UNKNOWN_DATE for s in server_list
+        )
         if not has_valid_date:
             self.log(f"首次读取未获取到续约日期，等待 {SERVER_LIST_RETRY_DELAY} 秒后重试...")
             time.sleep(SERVER_LIST_RETRY_DELAY)
@@ -805,16 +1312,14 @@ class RenewalBot:
 
     def _display_next_renewal_dates(self, server_list: list[dict]) -> None:
         """显示每台服务器的下次续约日期并输出最早日期。"""
-        earliest_date = None
         for server in server_list:
-            if server["date"] and server["date"] != "未知日期":
+            if server["date"] and server["date"] != UNKNOWN_DATE:
                 self.log(f"   - 服务器 {server['id']}: 下次可续约日期 {server['date']}")
-                if earliest_date is None or server["date"] < earliest_date:
-                    earliest_date = server["date"]
 
+        earliest_date = _find_earliest_renewal_date(server_list)
         if earliest_date:
             self.log(f"📅 下次续约窗口开启时间: {earliest_date}", LogLevel.INFO)
-            if GITHUB_OUTPUT:
+            if self.config.github_output or GITHUB_OUTPUT:
                 self._output_next_schedule(str(earliest_date))
 
     # ==================== 主入口 ====================
@@ -834,13 +1339,12 @@ class RenewalBot:
                 self.send_status_email("配置错误")
             return EXIT_FAILURE
 
-        status = "成功"
-        exit_code = EXIT_SUCCESS
+        # [Critical #3] 默认失败关闭，只有完整成功路径才更新为成功
+        status = "失败"
+        exit_code = EXIT_FAILURE
+        renewal_succeeded = False
         try:
             self.log("--- 开始 Euserv 自动续期任务 ---")
-
-            # 预加载 OCR 模型，减少首次验证码识别延迟
-            self.prewarm_ocr()
 
             self._perform_login()
 
@@ -853,26 +1357,42 @@ class RenewalBot:
                 )
                 status = "异常"
                 exit_code = EXIT_FAILURE
-                self._safe_refresh_session()
+                return EXIT_FAILURE
             elif not servers_to_renew:
                 # 智能调度：未到续约日期，跳过执行
                 self._log_non_renewable_servers(all_servers)
-                self.log("ℹ️ 未到续约日期，跳过执行。", LogLevel.INFO)
+                self.log("未到续约日期，跳过执行。", LogLevel.INFO)
                 status = "跳过"
+                exit_code = EXIT_SKIPPED
                 return EXIT_SKIPPED
             else:
-                if not self._process_server_renewals(servers_to_renew):
+                renewal_succeeded = self._process_server_renewals(servers_to_renew)
+                if not renewal_succeeded:
                     status = "失败"
                     exit_code = EXIT_FAILURE
                 self._safe_refresh_session()
 
-            self._check_post_renewal_status()
+            post_check_ok = self._check_post_renewal_status()
             self.log("\n🏁 --- 所有工作完成 ---")
+            if renewal_succeeded and post_check_ok:
+                status = "成功"
+                exit_code = EXIT_SUCCESS
+            else:
+                status = "失败"
+                exit_code = EXIT_FAILURE
 
         except (LoginError, RenewalError, PinRetrievalError, CaptchaError) as e:
             status = "失败"
             exit_code = EXIT_FAILURE
-            self.log(f"❗ 脚本执行过程中发生致命错误: {e}")
+            self.log(
+                f"❗ 脚本执行过程中发生致命错误: {type(e).__name__}: {e}"
+            )
+        except Exception as e:
+            status = "失败"
+            exit_code = EXIT_FAILURE
+            self.log(
+                f"❗ 脚本执行过程中发生未预期错误: {type(e).__name__}: {e}"
+            )
         finally:
             self._cleanup()  # 关闭 HTTP Session
             self.send_status_email(status)
@@ -884,7 +1404,7 @@ def main() -> None:
     """向后兼容的入口点，使用 RenewalBot 实例。"""
     bot = RenewalBot()
     exit_code = bot.run()
-    exit(exit_code)
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":

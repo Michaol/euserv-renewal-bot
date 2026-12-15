@@ -3,7 +3,14 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .ruff_cache/
-.claude/
+
+# Test coverage
+.coverage
+htmlcov/
+
+# Environment & secrets
+.env
+.env.*
 
 # Logs & caches
 log_cache.txt
@@ -15,4 +22,9 @@ debug_page.html
 
 # Virtual environment
 venv/
+.venv/
+
+# IDE / Agent local configs
+.vscode/
+.claude/
 .ace-tool/
