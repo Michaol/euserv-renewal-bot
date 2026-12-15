@@ -121,6 +121,7 @@ UNKNOWN_DATE = "未知日期"
 HTML_PARSER = "html.parser"
 
 # URL 常量
+HTTPS_PREFIX = "https://"
 EUSERV_ORIGIN = "https://support.euserv.com"
 EUSERV_BASE_URL = f"{EUSERV_ORIGIN}/index.iphp"
 EUSERV_CAPTCHA_URL = f"{EUSERV_ORIGIN}/securimage_show.php"
@@ -354,7 +355,7 @@ def _extract_ca_issuers_from_der(der: bytes) -> list[str]:
         if length >= 0x80 or pos + 2 + length > len(der):
             continue
         url = der[pos + 2 : pos + 2 + length].decode("ascii", errors="ignore")
-        if url.startswith(("http://", "https://")):
+        if url.startswith(("http://", HTTPS_PREFIX)):
             urls.append(url)
     return urls
 
@@ -416,7 +417,7 @@ def _collect_aia_intermediates(
             seen.add(url)
             try:
                 fetched = _fetch_aia_intermediate(url)
-            except (requests.RequestException, ssl.SSLError, OSError, ValueError):
+            except (OSError, ValueError):
                 continue
             if fetched is not None:
                 inter_pem, child_urls = fetched
@@ -1083,12 +1084,12 @@ class RenewalBot:
         host = urlparse(EUSERV_ORIGIN).hostname or "support.euserv.com"
         try:
             ctx = _build_aia_ssl_context(host)
-        except (OSError, ssl.SSLError, ValueError):
+        except (OSError, ValueError):
             return False
         if ctx is None:
             return False
         self._ssl_context = ctx
-        session.mount("https://", self._create_https_adapter(retry_strategy))
+        session.mount(HTTPS_PREFIX, self._create_https_adapter(retry_strategy))
         self.log(
             "检测到服务端证书链不完整，已通过 AIA 补全中间证书并保持完整根证书校验",
             LogLevel.WARNING,
@@ -1108,7 +1109,7 @@ class RenewalBot:
             status_forcelist=[500, 502, 503, 504],
             allowed_methods=["GET", "HEAD"],
         )
-        session.mount("https://", self._create_https_adapter(retry_strategy))
+        session.mount(HTTPS_PREFIX, self._create_https_adapter(retry_strategy))
 
         for attempt in range(LOGIN_MAX_RETRY_COUNT):
             self.current_login_attempt = attempt + 1
