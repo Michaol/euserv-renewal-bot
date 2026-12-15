@@ -3,12 +3,16 @@
 
 import os
 import re
+import ssl
 import sys
 import time
 import base64
+import ipaddress
 from dataclasses import dataclass
 from enum import Enum
+from urllib.parse import urlparse
 import requests
+from requests import certs as requests_certs
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
@@ -121,6 +125,11 @@ EUSERV_ORIGIN = "https://support.euserv.com"
 EUSERV_BASE_URL = f"{EUSERV_ORIGIN}/index.iphp"
 EUSERV_CAPTCHA_URL = f"{EUSERV_ORIGIN}/securimage_show.php"
 TRUECAPTCHA_API_URL = "https://api.apitruecaptcha.org/one/gettext"
+
+# RFC 5280 AIA caIssuers OID (1.3.6.1.5.5.7.48.2)
+_AIA_CA_ISSUERS_OID = b"\x06\x08\x2b\x06\x01\x05\x05\x07\x30\x02"
+_AIA_MAX_CERT_BYTES = 65536
+_AIA_MAX_DEPTH = 3
 
 # IMAP 日期月份映射 (避免依赖 locale 的 %b)
 _IMAP_MONTHS = (
@@ -316,6 +325,122 @@ def _sanitize_debug_html(html: str) -> str:
         flags=re.I,
     )
     return sanitized
+
+
+class _SSLContextAdapter(HTTPAdapter):
+    """使用自定义严格 SSLContext 的 HTTPS 适配器。"""
+
+    def __init__(self, ssl_context: ssl.SSLContext, **kwargs: Any) -> None:
+        self._ssl_context = ssl_context
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, *args: Any, **kwargs: Any):
+        kwargs["ssl_context"] = self._ssl_context
+        return super().init_poolmanager(*args, **kwargs)
+
+
+def _extract_ca_issuers_from_der(der: bytes) -> list[str]:
+    """从 X.509 DER 证书字节中提取 AIA caIssuers HTTP/HTTPS URI。"""
+    urls: list[str] = []
+    pos = 0
+    while True:
+        idx = der.find(_AIA_CA_ISSUERS_OID, pos)
+        if idx == -1:
+            break
+        pos = idx + len(_AIA_CA_ISSUERS_OID)
+        if pos + 2 > len(der) or der[pos] != 0x86:
+            continue
+        length = der[pos + 1]
+        if length >= 0x80 or pos + 2 + length > len(der):
+            continue
+        url = der[pos + 2 : pos + 2 + length].decode("ascii", errors="ignore")
+        if url.startswith(("http://", "https://")):
+            urls.append(url)
+    return urls
+
+
+def _is_safe_aia_url(url: str) -> bool:
+    """校验 AIA 下载 URL，仅允许公网 HTTP/HTTPS 地址。"""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme not in ("http", "https") or not host:
+        return False
+    if host == "localhost" or host.endswith((".local", ".internal")):
+        return False
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return True
+
+
+def _fetch_aia_intermediate(url: str) -> tuple[str, list[str]] | None:
+    """下载并校验证书链中的非自签名 CA 中间证书。"""
+    if not _is_safe_aia_url(url):
+        return None
+    resp = requests.get(url, timeout=API_TIMEOUT_SECONDS)
+    resp.raise_for_status()
+    raw = resp.content
+    if len(raw) > _AIA_MAX_CERT_BYTES:
+        return None
+    inter_pem = (
+        raw.decode("ascii")
+        if raw.startswith(b"-----BEGIN")
+        else ssl.DER_cert_to_PEM_cert(raw)
+    )
+    tmp_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tmp_ctx.load_verify_locations(cadata=inter_pem)
+    ca_certs = tmp_ctx.get_ca_certs()
+    if not ca_certs:
+        return None
+    info = ca_certs[0]
+    if info.get("subject") == info.get("issuer"):
+        return None
+    next_urls = list(
+        info.get("caIssuers")
+        or _extract_ca_issuers_from_der(ssl.PEM_cert_to_DER_cert(inter_pem))
+    )
+    return inter_pem, next_urls
+
+
+def _collect_aia_intermediates(
+    pending_urls: list[str], max_depth: int
+) -> list[str]:
+    """按 AIA 链递归收集非自签名 CA 中间证书。"""
+    intermediates: list[str] = []
+    seen: set[str] = set()
+    for _ in range(max_depth):
+        next_urls: list[str] = []
+        for url in pending_urls:
+            if url in seen:
+                continue
+            seen.add(url)
+            try:
+                fetched = _fetch_aia_intermediate(url)
+            except (requests.RequestException, ssl.SSLError, OSError, ValueError):
+                continue
+            if fetched is not None:
+                inter_pem, child_urls = fetched
+                intermediates.append(inter_pem)
+                next_urls.extend(child_urls)
+        if not next_urls:
+            break
+        pending_urls = next_urls
+    return intermediates
+
+
+def _build_aia_ssl_context(
+    host: str, port: int = 443, max_depth: int = _AIA_MAX_DEPTH
+) -> ssl.SSLContext | None:
+    """构造带 AIA 中间证书的严格根证书校验 SSLContext。"""
+    leaf_pem = ssl.get_server_certificate((host, port), timeout=HTTP_TIMEOUT_SECONDS)
+    pending_urls = _extract_ca_issuers_from_der(ssl.PEM_cert_to_DER_cert(leaf_pem))
+    intermediates = _collect_aia_intermediates(pending_urls, max_depth)
+    if not intermediates:
+        return None
+    ctx = ssl.create_default_context(cafile=requests_certs.where())
+    ctx.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
+    ctx.load_verify_locations(cadata="\n".join(intermediates))
+    return ctx
 
 
 class EmailNotifier:
@@ -754,6 +879,7 @@ class RenewalBot:
         self.current_login_attempt = 1
         self.session: requests.Session | None = None
         self.sess_id: str | None = None
+        self._ssl_context: ssl.SSLContext | None = None
         self._captcha_solver = CaptchaSolver(self.config, self.log)
         self._email_notifier = EmailNotifier(self.config, self.log)
         self._pin_client = ImapPinClient(self.config, self.log)
@@ -935,6 +1061,40 @@ class RenewalBot:
         except LoginError as e:
             self.log(f"刷新 session 失败 (不影响已提交的续约): {e}", LogLevel.WARNING)
 
+    def _create_https_adapter(self, retry_strategy: Retry) -> HTTPAdapter:
+        """创建 HTTPS 适配器，已缓存 AIA SSLContext 时优先复用。"""
+        if self._ssl_context is not None:
+            return _SSLContextAdapter(self._ssl_context, max_retries=retry_strategy)
+        return HTTPAdapter(max_retries=retry_strategy)
+
+    def _try_enable_aia_ssl(
+        self,
+        session: requests.Session,
+        retry_strategy: Retry,
+        err: requests.exceptions.SSLError,
+    ) -> bool:
+        """当服务端缺失中间证书时尝试通过 AIA 补全并保持严格根证书校验。"""
+        err_text = str(err)
+        if (
+            "CERTIFICATE_VERIFY_FAILED" not in err_text
+            and "unable to get local issuer certificate" not in err_text
+        ):
+            return False
+        host = urlparse(EUSERV_ORIGIN).hostname or "support.euserv.com"
+        try:
+            ctx = _build_aia_ssl_context(host)
+        except (OSError, ssl.SSLError, ValueError):
+            return False
+        if ctx is None:
+            return False
+        self._ssl_context = ctx
+        session.mount("https://", self._create_https_adapter(retry_strategy))
+        self.log(
+            "检测到服务端证书链不完整，已通过 AIA 补全中间证书并保持完整根证书校验",
+            LogLevel.WARNING,
+        )
+        return True
+
     def _perform_login(self) -> None:
         """执行登录流程，包含重试逻辑。成功后设置 self.sess_id 和 self.session。"""
         headers = {"user-agent": USER_AGENT, "origin": EUSERV_ORIGIN}
@@ -948,8 +1108,7 @@ class RenewalBot:
             status_forcelist=[500, 502, 503, 504],
             allowed_methods=["GET", "HEAD"],
         )
-        adapter = HTTPAdapter(max_retries=retry_strategy)
-        session.mount("https://", adapter)
+        session.mount("https://", self._create_https_adapter(retry_strategy))
 
         for attempt in range(LOGIN_MAX_RETRY_COUNT):
             self.current_login_attempt = attempt + 1
@@ -960,6 +1119,10 @@ class RenewalBot:
             try:
                 if self._attempt_login(headers):
                     return
+            except requests.exceptions.SSLError as e:
+                self.log(f"登录尝试失败: {e}")
+                if self._ssl_context is None:
+                    self._try_enable_aia_ssl(session, retry_strategy, e)
             except (requests.RequestException, ValueError, CaptchaError) as e:
                 self.log(f"登录尝试失败: {e}")
 

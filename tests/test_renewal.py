@@ -1,6 +1,7 @@
 # Test suite for Euserv Renewal Bot
 import imaplib
 import re
+import ssl
 import sys
 from datetime import date
 from email.mime.multipart import MIMEMultipart
@@ -38,11 +39,15 @@ from Euserv_Renewal import (
     PinRetrievalError,
     RenewalBot,
     RenewalError,
+    _extract_ca_issuers_from_der,
+    _fetch_aia_intermediate,
     _format_imap_date,
     _infer_smtp_host,
+    _is_safe_aia_url,
     _IMAP_MONTHS,
     _parse_smtp_port,
     _sanitize_debug_html,
+    _SSLContextAdapter,
 )
 
 
@@ -1879,6 +1884,131 @@ class TestWorkflowHardening:
         ]
         assert artifact_paths == ["captcha_failed.png", "debug_page.html"]
         assert "if-no-files-found: ignore" in upload_step
+
+
+class TestAiaSslFallback:
+    """Test root-anchored RFC 5280 AIA SSL intermediate resolution."""
+
+    def test_extract_ca_issuers_from_der_extracts_http_urls_only(self):
+        oid = b"\x06\x08\x2b\x06\x01\x05\x05\x07\x30\x02"
+        url_http = b"http://yr2.i.lencr.org/"
+        url_https = b"https://ca.example.com/inter.crt"
+        url_ldap = b"ldap://ignored.example.com/cn=ca"
+        der = (
+            b"\x30\x82"
+            + oid
+            + bytes([0x86, len(url_http)])
+            + url_http
+            + oid
+            + bytes([0x86, len(url_ldap)])
+            + url_ldap
+            + oid
+            + bytes([0x86, len(url_https)])
+            + url_https
+        )
+        assert _extract_ca_issuers_from_der(der) == [
+            "http://yr2.i.lencr.org/",
+            "https://ca.example.com/inter.crt",
+        ]
+        assert _extract_ca_issuers_from_der(b"no-aia-here") == []
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("http://yr2.i.lencr.org/", True),
+            ("https://x1.i.lencr.org/cert.der", True),
+            ("file:///etc/passwd", False),
+            ("http://localhost/cert.der", False),
+            ("http://127.0.0.1/cert.der", False),
+            ("http://10.0.0.1/cert.der", False),
+            ("http://169.254.169.254/latest/meta-data", False),
+            ("http://issuer.local/cert.der", False),
+            ("http://issuer.internal/cert.der", False),
+        ],
+    )
+    def test_is_safe_aia_url(self, url, expected):
+        assert _is_safe_aia_url(url) is expected
+
+    def test_fetch_aia_intermediate_rejects_oversized_and_non_ca_and_self_signed(
+        self, monkeypatch
+    ):
+        oversized = MagicMock(content=b"x" * 70000)
+        oversized.raise_for_status = Mock()
+        monkeypatch.setattr(Euserv_Renewal.requests, "get", Mock(return_value=oversized))
+        assert _fetch_aia_intermediate("http://yr2.i.lencr.org/") is None
+
+        pem_bytes = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+        valid_resp = MagicMock(content=pem_bytes)
+        valid_resp.raise_for_status = Mock()
+        monkeypatch.setattr(
+            Euserv_Renewal.requests, "get", Mock(return_value=valid_resp)
+        )
+
+        # Reject non-CA (get_ca_certs returns [])
+        non_ca_ctx = MagicMock()
+        non_ca_ctx.get_ca_certs.return_value = []
+        monkeypatch.setattr(
+            Euserv_Renewal.ssl, "SSLContext", Mock(return_value=non_ca_ctx)
+        )
+        assert _fetch_aia_intermediate("http://yr2.i.lencr.org/") is None
+
+        # Reject self-signed (subject == issuer)
+        self_signed_ctx = MagicMock()
+        self_signed_ctx.get_ca_certs.return_value = [
+            {
+                "subject": ((("commonName", "Root"),),),
+                "issuer": ((("commonName", "Root"),),),
+            }
+        ]
+        monkeypatch.setattr(
+            Euserv_Renewal.ssl, "SSLContext", Mock(return_value=self_signed_ctx)
+        )
+        assert _fetch_aia_intermediate("http://yr2.i.lencr.org/") is None
+
+        # Accept valid non-self-signed CA intermediate
+        valid_ctx = MagicMock()
+        valid_ctx.get_ca_certs.return_value = [
+            {
+                "subject": ((("commonName", "YR2"),),),
+                "issuer": ((("commonName", "Root YR"),),),
+                "caIssuers": ("http://yr.i.lencr.org/",),
+            }
+        ]
+        monkeypatch.setattr(
+            Euserv_Renewal.ssl, "SSLContext", Mock(return_value=valid_ctx)
+        )
+        fetched = _fetch_aia_intermediate("http://yr2.i.lencr.org/")
+        assert fetched == (pem_bytes.decode("ascii"), ["http://yr.i.lencr.org/"])
+
+    def test_perform_login_enables_aia_ssl_and_retries(self, monkeypatch):
+        fake_session = MagicMock()
+        monkeypatch.setattr(
+            Euserv_Renewal.requests, "Session", MagicMock(return_value=fake_session)
+        )
+        monkeypatch.setattr(Euserv_Renewal.time, "sleep", lambda _: None)
+
+        fake_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        monkeypatch.setattr(
+            Euserv_Renewal, "_build_aia_ssl_context", Mock(return_value=fake_ctx)
+        )
+
+        ssl_err = requests.exceptions.SSLError(
+            "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: "
+            "unable to get local issuer certificate"
+        )
+        bot = RenewalBot()
+        monkeypatch.setattr(
+            bot, "_attempt_login", Mock(side_effect=[ssl_err, True])
+        )
+
+        bot._perform_login()
+
+        assert bot._ssl_context is fake_ctx
+        assert bot._attempt_login.call_count == 2
+        assert fake_session.mount.call_count == 2
+        mounted_adapter = fake_session.mount.call_args_list[-1][0][1]
+        assert isinstance(mounted_adapter, _SSLContextAdapter)
+        assert any("AIA" in msg for msg in bot.log_messages)
 
 
 # Run tests if executed directly
